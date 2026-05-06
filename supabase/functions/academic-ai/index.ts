@@ -1,0 +1,155 @@
+import "jsr:@supabase/functions-js/edge-runtime.d.ts";
+
+const GEMINI_API_KEY = Deno.env.get("GEMINI_API_KEY");
+
+// FC-21: CORS allowlist (was '*' before). Set ALLOWED_ORIGINS env var on the
+// function with comma-separated origins (e.g. "https://app.example.com,http://localhost:3000").
+const ALLOWED_ORIGINS = (Deno.env.get("ALLOWED_ORIGINS") || "").split(",").filter(Boolean);
+
+function getCorsHeaders(req: Request) {
+    const origin = req.headers.get("Origin") || "";
+    const allowedOrigin = ALLOWED_ORIGINS.includes(origin) ? origin : (ALLOWED_ORIGINS[0] || "");
+    return {
+        "Access-Control-Allow-Origin": allowedOrigin,
+        "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+        "Access-Control-Allow-Methods": "POST, OPTIONS",
+    };
+}
+
+// FC-19: per-instance rate limit (FC-5 known limitation: not shared across function instances).
+// 30 requests per minute per Authorization header. Replace with Upstash for production scale.
+const RATE_MAP = new Map<string, { count: number; resetAt: number }>();
+const RATE_LIMIT = 30;
+const RATE_WINDOW_MS = 60_000;
+
+function checkRateLimit(key: string): { allowed: boolean; resetIn: number } {
+    const now = Date.now();
+    const entry = RATE_MAP.get(key);
+    if (!entry || now > entry.resetAt) {
+        RATE_MAP.set(key, { count: 1, resetAt: now + RATE_WINDOW_MS });
+        return { allowed: true, resetIn: RATE_WINDOW_MS / 1000 };
+    }
+    entry.count++;
+    if (entry.count > RATE_LIMIT) {
+        return { allowed: false, resetIn: Math.ceil((entry.resetAt - now) / 1000) };
+    }
+    return { allowed: true, resetIn: Math.ceil((entry.resetAt - now) / 1000) };
+}
+
+Deno.serve(async (req) => {
+    const corsHeaders = getCorsHeaders(req);
+
+    if (req.method === "OPTIONS") {
+        return new Response("ok", { headers: corsHeaders });
+    }
+
+    try {
+        // Defense-in-depth: require an Authorization header (Supabase normally
+        // verifies the JWT itself when verify_jwt=true on the function). This
+        // also protects when verify_jwt is misconfigured (audit Q16).
+        const authHeader = req.headers.get("Authorization");
+        if (!authHeader) {
+            return new Response(JSON.stringify({ error: "Authentication required" }), {
+                status: 401,
+                headers: { ...corsHeaders, "Content-Type": "application/json" },
+            });
+        }
+
+        const rl = checkRateLimit(authHeader);
+        if (!rl.allowed) {
+            return new Response(JSON.stringify({ error: "Too many requests" }), {
+                status: 429,
+                headers: { ...corsHeaders, "Content-Type": "application/json", "Retry-After": String(rl.resetIn) },
+            });
+        }
+
+        const { messages } = await req.json();
+
+        if (!messages || !Array.isArray(messages)) {
+            throw new Error("Messages array is required");
+        }
+
+        if (!GEMINI_API_KEY) {
+            throw new Error("GEMINI_API_KEY is not set in Supabase Secrets");
+        }
+
+        // --- Message Normalization (Critical for Gemini) ---
+        // 1. Map roles to Gemini format (assistant -> model)
+        let formattedMessages = messages
+            .filter((m: any) => m.content && String(m.content).trim().length > 0)
+            .map((m: any) => ({
+                role: m.role === "assistant" ? "model" : "user",
+                parts: [{ text: String(m.content) }],
+            }));
+
+        // 2. Ensure history starts with 'user' role
+        const firstUserIndex = formattedMessages.findIndex((m) => m.role === "user");
+        if (firstUserIndex === -1) {
+            // Graceful fallback
+            return new Response(JSON.stringify({ response: "Hello! How can I help you studying?" }), {
+                headers: { ...corsHeaders, "Content-Type": "application/json" },
+            });
+        }
+        formattedMessages = formattedMessages.slice(firstUserIndex);
+
+        // 3. Ensure roles alternate strictly
+        const normalizedMessages: typeof formattedMessages = [];
+        let lastRole: string | null = null;
+        for (const msg of formattedMessages) {
+            if (msg.role !== lastRole) {
+                normalizedMessages.push(msg);
+                lastRole = msg.role;
+            } else {
+                // Merge consecutive messages of same role
+                normalizedMessages[normalizedMessages.length - 1].parts[0].text += "\n" + msg.parts[0].text;
+            }
+        }
+
+        // 4. Ensure last message is from user
+        if (normalizedMessages.length > 0 && normalizedMessages[normalizedMessages.length - 1].role !== "user") {
+            normalizedMessages.pop();
+        }
+
+        if (normalizedMessages.length === 0) {
+            throw new Error("No valid conversation history found");
+        }
+
+        // Using v1beta for access to newer models like 2.5-flash
+        const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_API_KEY}`;
+
+        const response = await fetch(geminiUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                contents: normalizedMessages,
+                systemInstruction: {
+                    parts: [{ text: "You are Academic Compass, a helpful AI study assistant for university students. You provide accurate, academic, and encouraging support. Be concise but thorough." }],
+                },
+            }),
+        });
+
+        if (!response.ok) {
+            // FC-18 pattern: don't pass provider error to client.
+            try {
+                const errorData = await response.json();
+                console.error("Gemini API Error:", JSON.stringify(errorData));
+            } catch {
+                console.error("Gemini API non-JSON error, status:", response.status);
+            }
+            throw new Error(`Gemini API error (${response.status})`);
+        }
+
+        const data = await response.json();
+        const aiText = data.candidates?.[0]?.content?.parts?.[0]?.text || "I am sorry, I could not generate a response.";
+
+        return new Response(JSON.stringify({ response: aiText }), {
+            headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+    } catch (error) {
+        console.error("Function Error:", error);
+        return new Response(JSON.stringify({ error: error instanceof Error ? error.message : "Internal error" }), {
+            status: 500,
+            headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+    }
+});
